@@ -30,6 +30,11 @@ async def root():
     })
 
 
+@app.head("/")
+async def root_head():
+    return PlainTextResponse("", status_code=200)
+
+
 @app.get("/health")
 async def health():
     return JSONResponse({
@@ -37,6 +42,11 @@ async def health():
         "clients": len(clients),
         "time": time.time(),
     })
+
+
+@app.head("/health")
+async def health_head():
+    return PlainTextResponse("", status_code=200)
 
 
 @app.get("/ping")
@@ -110,12 +120,10 @@ async def websocket_handler(ws: WebSocket):
                 })
 
                 if packet_type == "hello" and old_id != client_id:
-                    # Отправляем новому клиенту список уже подключённых клиентов.
                     for other_ws, meta in list(clients.items()):
                         if other_ws is not ws and meta.get("client_id"):
                             await safe_send(ws, public_user_packet(meta, "hello_back"))
 
-                    # Сообщаем остальным, что появился новый клиент.
                     await broadcast(public_user_packet(clients[ws], "user_online"), exclude=ws)
                     continue
 

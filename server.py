@@ -1,17 +1,14 @@
-import asyncio
 import json
-import os
 import time
 from typing import Dict, Any
 
-import websockets
-from websockets.server import WebSocketServerProtocol
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, PlainTextResponse
 
-HOST = os.getenv("HOST", "0.0.0.0")
-PORT = int(os.getenv("PORT", "8000"))
-MAX_MB = int(os.getenv("MAX_MB", "50"))
+MAX_CLIENTS = 500
+clients: Dict[WebSocket, Dict[str, Any]] = {}
 
-clients: Dict[WebSocketServerProtocol, Dict[str, Any]] = {}
+app = FastAPI(title="Reley Relay Server")
 
 
 def public_user_packet(meta: Dict[str, Any], packet_type: str = "user_online") -> Dict[str, Any]:
@@ -24,38 +21,77 @@ def public_user_packet(meta: Dict[str, Any], packet_type: str = "user_online") -
     }
 
 
-async def safe_send(ws: WebSocketServerProtocol, packet: Dict[str, Any]) -> None:
+@app.get("/")
+async def root():
+    return JSONResponse({
+        "status": "ok",
+        "service": "Reley WebSocket relay",
+        "clients": len(clients),
+    })
+
+
+@app.get("/health")
+async def health():
+    return JSONResponse({
+        "status": "ok",
+        "clients": len(clients),
+        "time": time.time(),
+    })
+
+
+@app.get("/ping")
+async def ping():
+    return PlainTextResponse("OK")
+
+
+async def safe_send(ws: WebSocket, packet: Dict[str, Any]) -> None:
     try:
-        await ws.send(json.dumps(packet, ensure_ascii=False))
+        await ws.send_text(json.dumps(packet, ensure_ascii=False))
     except Exception:
-        pass
+        clients.pop(ws, None)
 
 
-async def broadcast(packet: Dict[str, Any], exclude: WebSocketServerProtocol | None = None) -> None:
+async def broadcast(packet: Dict[str, Any], exclude: WebSocket | None = None) -> None:
     dead = []
+    text = json.dumps(packet, ensure_ascii=False)
+
     for ws in list(clients.keys()):
         if ws is exclude:
             continue
         try:
-            await ws.send(json.dumps(packet, ensure_ascii=False))
+            await ws.send_text(text)
         except Exception:
             dead.append(ws)
+
     for ws in dead:
         clients.pop(ws, None)
 
 
-async def handler(ws: WebSocketServerProtocol):
+@app.websocket("/")
+async def websocket_handler(ws: WebSocket):
+    await ws.accept()
+
+    if len(clients) >= MAX_CLIENTS:
+        await ws.close(code=1013)
+        return
+
     remote_ip = "server"
     try:
-        if ws.remote_address:
-            remote_ip = str(ws.remote_address[0])
+        if ws.client:
+            remote_ip = str(ws.client.host)
     except Exception:
         pass
 
-    clients[ws] = {"client_id": None, "nickname": "Unknown", "sender_ip": remote_ip}
+    clients[ws] = {
+        "client_id": None,
+        "nickname": "Unknown",
+        "sender_ip": remote_ip,
+    }
 
     try:
-        async for raw in ws:
+        while True:
+            raw = await ws.receive_text()
+
             try:
                 packet = json.loads(raw)
             except Exception:
@@ -67,12 +103,19 @@ async def handler(ws: WebSocketServerProtocol):
 
             if client_id:
                 old_id = clients[ws].get("client_id")
-                clients[ws].update({"client_id": client_id, "nickname": nickname, "sender_ip": remote_ip})
+                clients[ws].update({
+                    "client_id": client_id,
+                    "nickname": nickname,
+                    "sender_ip": remote_ip,
+                })
 
                 if packet_type == "hello" and old_id != client_id:
+                    # Отправляем новому клиенту список уже подключённых клиентов.
                     for other_ws, meta in list(clients.items()):
                         if other_ws is not ws and meta.get("client_id"):
                             await safe_send(ws, public_user_packet(meta, "hello_back"))
+
+                    # Сообщаем остальным, что появился новый клиент.
                     await broadcast(public_user_packet(clients[ws], "user_online"), exclude=ws)
                     continue
 
@@ -84,17 +127,11 @@ async def handler(ws: WebSocketServerProtocol):
 
             await broadcast(packet, exclude=ws)
 
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
     finally:
         meta = clients.pop(ws, None)
         if meta and meta.get("client_id"):
             await broadcast(public_user_packet(meta, "user_offline"), exclude=ws)
-
-
-async def main() -> None:
-    print(f"Online Chat server listening on ws://{HOST}:{PORT}")
-    async with websockets.serve(handler, HOST, PORT, max_size=MAX_MB * 1024 * 1024 * 2, ping_interval=20, ping_timeout=20):
-        await asyncio.Future()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
